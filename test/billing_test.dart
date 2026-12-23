@@ -2,7 +2,6 @@
 // the user pays, and the plans screen.
 import 'dart:convert';
 
-import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -11,6 +10,7 @@ import 'package:quiz_alarm/screens/upgrade_screen.dart';
 import 'package:quiz_alarm/services/account.dart';
 import 'package:quiz_alarm/services/ai_client.dart';
 import 'package:quiz_alarm/services/billing.dart';
+import 'package:quiz_alarm/services/entitlements.dart';
 import 'package:quiz_alarm/services/server_config.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -541,7 +541,9 @@ void main() {
   });
 
   test('the website address carries a one-time code after the #', () async {
-    final requests = fakePay((_) => ok({'code': 'abc-DEF_1', 'expires_in': 120}));
+    final requests = fakePay(
+      (_) => ok({'code': 'abc-DEF_1', 'expires_in': 120}),
+    );
     final url = await Billing.checkoutUrl(tier: 'pro', period: 'year');
     expect(requests.single.method, 'POST');
     expect(requests.single.url.path, endsWith('/v1/pay/handoff'));
@@ -574,9 +576,10 @@ void main() {
     var downloaded = 0;
     Billing.onPaid = () async => downloaded++;
     final before = await Billing.plans();
+    final changesBefore = Billing.changes.value;
 
     expect(await Billing.planChangedSince(before), isNull);
-    expect(Billing.changes.value, 0);
+    expect(Billing.changes.value, changesBefore);
 
     paidOnSite = true;
     final status = await Billing.planChangedSince(before);
@@ -584,7 +587,7 @@ void main() {
     expect(status!.paid, isTrue);
     expect(status.tierName, 'Pro');
     expect(status.expires, DateTime.utc(2026, 12, 21, 10));
-    expect(Billing.changes.value, 1);
+    expect(Billing.changes.value, changesBefore + 1);
     expect(downloaded, 1);
   });
 
@@ -602,6 +605,8 @@ void main() {
   });
 
   group('the plans screen', () {
+    tearDown(Entitlements.instance.resetForTest);
+
     Future<void> open(WidgetTester tester) async {
       tester.view.physicalSize = const Size(412, 2600);
       tester.view.devicePixelRatio = 1;
@@ -658,7 +663,12 @@ void main() {
     });
 
     testWidgets('one option per tier: no switch', (tester) async {
-      fakePay((_) => ok({..._offer, 'tiers': [_max]}));
+      fakePay(
+        (_) => ok({
+          ..._offer,
+          'tiers': [_max],
+        }),
+      );
       await open(tester);
       expect(find.text('Monthly'), findsNothing);
       expect(find.text('Yearly'), findsNothing);
@@ -698,6 +708,7 @@ void main() {
       await tester.tap(find.text('Yearly'));
       await tester.pumpAndSettle();
       expect(find.text('Adds 365 days'), findsOneWidget);
+      Entitlements.instance.resetForTest();
     });
 
     testWidgets('premium given by hand shows as Premium', (tester) async {
@@ -731,7 +742,10 @@ void main() {
 
       expect(requests.map(call), ['plans', 'handoff']);
       // The page, the one-time code, and what was being looked at.
-      expect(opened.single, '${ServerConfig.payUrl}#code=abc&tier=max&period=month');
+      expect(
+        opened.single,
+        '${ServerConfig.payUrl}#code=abc&tier=max&period=month',
+      );
       expect(
         find.text('Finish paying on the website, then come back here.'),
         findsOneWidget,
@@ -744,6 +758,7 @@ void main() {
       await arrive(tester);
       expect(find.text('You are on Pro until $expires.'), findsOneWidget);
       expect(find.text('Done'), findsOneWidget);
+      Entitlements.instance.resetForTest();
     });
 
     testWidgets('a browser that cannot open says so and stays on the plans', (
@@ -876,14 +891,13 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('Save KES 1,100'), findsOneWidget);
       final list = find.byType(Scrollable).first;
-      await tester.scrollUntilVisible(
-        find.text(go),
-        200,
-        scrollable: list,
-      );
+      await tester.scrollUntilVisible(find.text(go), 200, scrollable: list);
+      await tester.ensureVisible(find.text(go));
+      await tester.pumpAndSettle();
       await tester.tap(find.text(go));
       await arrive(tester);
       expect(find.text('Cancel'), findsOneWidget);
+      Entitlements.instance.resetForTest();
     });
   });
 }

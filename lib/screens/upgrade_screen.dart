@@ -9,7 +9,6 @@ library;
 
 import 'dart:async';
 
-import 'package:flutter/foundation.dart' show visibleForTesting;
 
 import 'package:material_ui/material_ui.dart';
 
