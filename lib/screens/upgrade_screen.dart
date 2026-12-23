@@ -1,23 +1,25 @@
-/// The plans screen: the plan the user is on, the tiers for sale (by the
-/// month or the year), a discount code, and paying. M-Pesa is paid without
-/// leaving the app: the phone gets a prompt and this screen keeps asking
-/// the server until it went through. A card is paid on Paystack's own page,
-/// shown inside the app. Someone without an account is asked to create
-/// one first: a plan belongs to an account.
+/// The plans screen: the plan the user is on and the tiers for sale (by the
+/// month or the year). Paying is done on the website, not here: the button
+/// opens the website's pay page in the phone's browser (with a one-time code
+/// so the user need not sign in again), and this screen keeps asking the
+/// server until the plan changes. M-Pesa, cards and discount codes all
+/// live on the website. Someone without an account is asked to create one
+/// first: a plan belongs to an account.
 library;
 
 import 'dart:async';
 
-import 'package:flutter/services.dart';
+import 'package:flutter/foundation.dart' show visibleForTesting;
+
 import 'package:material_ui/material_ui.dart';
 
 import '../services/account.dart';
 import '../services/billing.dart';
 import '../services/entitlements.dart';
+import '../services/system_bridge.dart';
 import '../theme/app_theme.dart';
 import '../widgets/app_widgets.dart';
 import '../widgets/lock_prompt.dart';
-import 'card_pay_page.dart';
 
 /// Opens the plans screen. Finishes when the user comes back from it.
 Future<void> showUpgrade(BuildContext context) => Navigator.push(
@@ -28,23 +30,18 @@ Future<void> showUpgrade(BuildContext context) => Navigator.push(
 class UpgradeScreen extends StatefulWidget {
   const UpgradeScreen({super.key});
 
-  /// Shows Paystack's card page and says whether it reached the end
-  /// (true) or the user closed it (false). Tests replace it, because a
-  /// web view cannot run there.
+  /// Opens an address in the browser and says whether it could. Tests
+  /// replace it, because there is no browser to open there.
   @visibleForTesting
-  static Future<bool> Function(
-    BuildContext context,
-    String url,
-    String doneUrl,
-  )?
-  openCardPage;
+  static Future<bool> Function(String url)? openWebsite;
 
-  /// How often the server is asked about a payment being waited for, and
-  /// for how long before the screen stops asking by itself.
+  /// How often the server is asked whether the plan changed while the user
+  /// pays on the website, and for how long before the screen stops asking
+  /// by itself (it asks again when the app comes back to the front).
   @visibleForTesting
-  static Duration pollEvery = const Duration(seconds: 4);
+  static Duration pollEvery = const Duration(seconds: 5);
   @visibleForTesting
-  static Duration pollFor = const Duration(minutes: 2);
+  static Duration pollFor = const Duration(minutes: 10);
 
   @override
   State<UpgradeScreen> createState() => _UpgradeScreenState();
@@ -59,30 +56,13 @@ class _UpgradeScreenState extends State<UpgradeScreen>
 
   String _period = 'month';
   String? _tierId;
-  String _method = '';
-  final TextEditingController _phone = TextEditingController();
-
-  /// The discount code: what is typed, the price it gave, or why not.
-  final TextEditingController _code = TextEditingController();
-  PriceQuote? _quote;
-
-  /// The code as it was sent when [_quote] was asked for.
-  String _applied = '';
-  String? _codeError;
-  bool _quoting = false;
-
-  /// Goes up with every price asked for, so a slow answer for an earlier
-  /// tier or period is thrown away.
-  int _quoteRound = 0;
 
   _Step _step = _Step.choosing;
   bool _busy = false;
 
-  /// The payment being waited for, what to tell the user meanwhile, and
-  /// whether it is an M-Pesa prompt (or a card being confirmed).
-  String? _reference;
-  String _waitMessage = '';
-  bool _waitingForMpesa = true;
+  /// The plan as it was when the user went to the website. A different
+  /// plan afterwards means the payment went through.
+  PremiumOffer? _before;
   Timer? _poll;
 
   /// How many more times to ask before giving the user the choice.
@@ -97,31 +77,24 @@ class _UpgradeScreenState extends State<UpgradeScreen>
   /// The plan as the server said after the payment.
   PaymentStatus? _paid;
 
-  bool get _cardHere => UpgradeScreen.openCardPage != null || canShowCardPage;
-
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _load();
-    Billing.lastPhone().then((phone) {
-      if (mounted && _phone.text.isEmpty) _phone.text = phone;
-    });
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    // Nobody is looking any more, so stop asking. The payment stays
-    // remembered and the app checks it the next time it is opened.
+    // Nobody is looking any more, so stop asking. The plan is checked
+    // again whenever the app is opened.
     _poll?.cancel();
     Billing.watching = false;
-    _phone.dispose();
-    _code.dispose();
     super.dispose();
   }
 
-  /// Back in the app: most likely the user has just approved the payment.
+  /// Back in the app: most likely the user has just finished paying.
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed && _step == _Step.waiting) _check();
@@ -159,9 +132,6 @@ class _UpgradeScreenState extends State<UpgradeScreen>
         _period = offer.tiers.any((t) => t.option('month') != null)
             ? 'month'
             : 'year';
-        if (!offer.methods.contains(_method)) {
-          _method = offer.methods.isEmpty ? '' : offer.methods.first;
-        }
       });
     } catch (e) {
       if (mounted) setState(() => _loadError = e.toString());
@@ -194,11 +164,6 @@ class _UpgradeScreenState extends State<UpgradeScreen>
   PlanOption _optionOf(PremiumTier tier) =>
       tier.option(_period) ?? tier.options.first;
 
-  /// The code's price, when a working code is applied.
-  PriceQuote? get _discount => _quote;
-
-  num get _total => _discount?.price ?? _optionOf(_tier).price;
-
   void _choose({String? tier, String? period}) {
     if (_busy) return;
     setState(() {
@@ -206,130 +171,47 @@ class _UpgradeScreenState extends State<UpgradeScreen>
       _period = period ?? _period;
       _say(null);
     });
-    // The code may be worth something else here, or nothing.
-    if (_discount != null) _applyCode(code: _applied);
   }
 
-  /// Asks the server what [code] (or the typed one) does to the price.
-  /// True when it works.
-  Future<bool> _applyCode({String? code}) async {
-    final wanted = Billing.tidyCode(code ?? _code.text);
-    if (wanted.isEmpty) {
-      setState(_dropCode);
-      return false;
-    }
-    final round = ++_quoteRound;
-    setState(() {
-      _quoting = true;
-      _codeError = null;
-    });
-    try {
-      final tier = _tier;
-      final quote = await Billing.quote(
-        tier.id,
-        _optionOf(tier).period,
-        wanted,
-      );
-      if (!mounted || round != _quoteRound) return false;
-      setState(() {
-        _quoting = false;
-        _quote = quote.applied ? quote : null;
-        _applied = quote.applied ? wanted : '';
-        _codeError = quote.applied
-            ? null
-            : quote.codeMessage.isEmpty
-            ? 'That code is not valid.'
-            : quote.codeMessage;
-      });
-      return quote.applied;
-    } catch (e) {
-      if (!mounted || round != _quoteRound) return false;
-      setState(() {
-        _dropCode();
-        _codeError = e.toString();
-      });
-      return false;
-    }
-  }
+  // ---- Paying (on the website) ----------------------------------------
 
-  /// Back to the full price. An answer still on its way is ignored.
-  void _dropCode() {
-    _quoteRound++;
-    _quote = null;
-    _applied = '';
-    _codeError = null;
-    _quoting = false;
-  }
-
-  // ---- Paying ---------------------------------------------------------
-
-  Future<void> _pay() async {
-    if (_busy || _quoting) return;
-    FocusManager.instance.primaryFocus?.unfocus();
+  /// Opens the website's pay page in the browser, then waits for the plan
+  /// to change. With [again] the user is already waiting and only wants
+  /// the page opened once more (its code works once and soon expires).
+  Future<void> _openWebsite({bool again = false}) async {
+    if (_busy) return;
     final offer = _offer!;
     final tier = _tier;
-    final option = _optionOf(tier);
-
-    // A code that was typed but not applied: price it first, so the user
-    // sees what they will pay before anything is charged.
-    final typed = Billing.tidyCode(_code.text);
-    if (typed != _applied) {
-      await _applyCode();
-      return;
-    }
-
-    final free = _total <= 0;
-    // Nothing to pay needs no phone, so it goes the way that asks for none.
-    final method = free && offer.methods.contains('card') ? 'card' : _method;
-    final phone = _phone.text.trim();
-    if (!free && method == 'mpesa' && phone.isEmpty) {
-      setState(
-        () => _say(
-          'Enter your M-Pesa number, for example 0712 345 678.',
-          error: true,
-        ),
-      );
-      return;
-    }
-    if (!free && method == 'card' && !_cardHere) {
-      setState(
-        () => _say(
-          'Card payment is only available in the phone app.',
-          error: true,
-        ),
-      );
-      return;
-    }
-
     setState(() {
       _busy = true;
       _say(null);
     });
     try {
-      final payment = await Billing.start(
+      final url = await Billing.checkoutUrl(
         tier: tier.id,
-        period: option.period,
-        code: _applied,
-        method: method,
-        phone: phone,
+        period: _optionOf(tier).period,
+      );
+      final opened = await (UpgradeScreen.openWebsite ?? SystemBridge.openUrl)(
+        url,
       );
       if (!mounted) return;
-      if (payment.paid != null) {
-        setState(() => _showPaid(payment.paid!));
-      } else if (method == 'mpesa') {
-        setState(() {
-          _busy = false;
-          _startWaiting(
-            payment.reference,
-            payment.message.isEmpty
-                ? 'Check your phone and enter your M-Pesa PIN.'
-                : payment.message,
-            mpesa: true,
+      setState(() {
+        _busy = false;
+        if (!opened) {
+          _say(
+            'Could not open the browser. Check that this phone has one, '
+            'then try again.',
+            error: true,
           );
-        });
-      } else {
-        await _payByCard(payment);
-      }
+        } else if (again) {
+          _startPolling();
+        } else {
+          _before = Billing.last ?? offer;
+          _say(null);
+          _setStep(_Step.waiting);
+          _startPolling();
+        }
+      });
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -339,54 +221,10 @@ class _UpgradeScreenState extends State<UpgradeScreen>
     }
   }
 
-  /// Shows Paystack's page, then asks the server how it ended.
-  Future<void> _payByCard(PaymentStart payment) async {
-    // The home screen also checks payments when the app comes back to the
-    // front; this screen is doing it, so it must not.
-    Billing.watching = true;
-    final finished = await (UpgradeScreen.openCardPage ?? showCardPage)(
-      context,
-      payment.url,
-      payment.doneUrl,
-    );
-    if (!mounted) return;
-    PaymentStatus? status;
-    try {
-      status = await Billing.verify(payment.reference);
-    } catch (e) {
-      debugPrint('Could not check the card payment: $e');
-    }
-    if (!mounted) return;
-    setState(() {
-      _busy = false;
-      Billing.watching = false;
-      if (status?.paid == true) {
-        _showPaid(status!);
-      } else if (status?.state == PaymentState.failed) {
-        _say(_failedText, error: true);
-      } else if (finished) {
-        // Paid on the page, but the money has not been confirmed yet.
-        _startWaiting(
-          payment.reference,
-          'Confirming your payment. This takes a moment.',
-          mpesa: false,
-        );
-      } else {
-        _say(
-          'The card payment was not finished. If you did pay, your plan '
-          'will change shortly.',
-        );
-      }
-    });
-  }
-
-  static const String _failedText =
-      'That payment did not go through. Nothing was charged. Try again.';
-
   void _showPaid(PaymentStatus status) {
     _busy = false;
     _paid = status;
-    _reference = null;
+    _before = null;
     // Unlocks the paid features straight away, without a restart.
     unawaited(
       Entitlements.instance.apply(
@@ -402,16 +240,8 @@ class _UpgradeScreenState extends State<UpgradeScreen>
     _setStep(_Step.paid);
   }
 
-  void _startWaiting(String reference, String message, {required bool mpesa}) {
-    _reference = reference;
-    _waitMessage = message;
-    _waitingForMpesa = mpesa;
-    _say(null);
-    _setStep(_Step.waiting);
-    _startPolling();
-  }
-
-  /// Asks the server every few seconds, for a couple of minutes.
+  /// Asks the server every few seconds, for a good while: paying on the
+  /// website takes longer than answering a prompt.
   void _startPolling() {
     _timedOut = false;
     _pollsLeft =
@@ -424,36 +254,36 @@ class _UpgradeScreenState extends State<UpgradeScreen>
     });
   }
 
-  /// One question to the server about the payment being waited for.
+  /// One question to the server: is the plan different from before?
   /// [asked] is true when the user tapped "Check again": only then is a
-  /// problem reaching the server worth showing.
+  /// problem reaching the server, or no change yet, worth showing.
   Future<void> _check({bool asked = false}) async {
-    final reference = _reference;
-    if (reference == null || _checking || !mounted) return;
+    final before = _before;
+    if (before == null || _checking || !mounted) return;
     _checking = true;
     if (asked) setState(() => _say(null));
     PaymentStatus? status;
     String? problem;
     try {
-      status = await Billing.verify(reference);
+      status = await Billing.planChangedSince(before);
     } catch (e) {
       problem = e.toString();
     }
     _checking = false;
     // Cancelled, or the screen was left, while the server was answering.
-    if (!mounted || _reference != reference) return;
+    if (!mounted || !identical(_before, before)) return;
     setState(() {
-      if (status?.paid == true) {
-        _showPaid(status!);
-      } else if (status?.state == PaymentState.failed) {
-        _reference = null;
-        _setStep(_Step.choosing);
-        _say(_failedText, error: true);
+      if (status != null) {
+        _showPaid(status);
       } else if (asked) {
         if (problem != null) {
           _say(problem, error: true);
         } else {
-          // Still on its way: keep watching for a while longer.
+          _say(
+            'No payment has arrived yet. If you have just paid, give it a '
+            'minute.',
+          );
+          // Keep watching for a while longer.
           _startPolling();
         }
       } else if (!_timedOut && _pollsLeft <= 0) {
@@ -464,10 +294,10 @@ class _UpgradeScreenState extends State<UpgradeScreen>
     });
   }
 
-  /// Stops waiting. The payment stays remembered: if the user did pay,
-  /// the app notices the next time it is opened.
+  /// Stops waiting. If the user did pay, the plan changes the next time
+  /// the app asks the server (whenever it is opened).
   void _cancel() => setState(() {
-    _reference = null;
+    _before = null;
     _setStep(_Step.choosing);
     _say(null);
   });
@@ -560,7 +390,7 @@ class _UpgradeScreenState extends State<UpgradeScreen>
         ? const <Widget>[]
         : [_Note(_note!, error: _noteIsError), const SizedBox(height: 14)];
 
-    if (!offer.enabled || offer.tiers.isEmpty || offer.methods.isEmpty) {
+    if (!offer.enabled || offer.tiers.isEmpty) {
       return [
         ...note,
         Padding(
@@ -577,12 +407,6 @@ class _UpgradeScreenState extends State<UpgradeScreen>
     }
 
     final tier = _tier;
-    final discount = _discount;
-    final free = _total <= 0;
-    final money = Billing.money(_total, offer.currency);
-    final heading = theme.textTheme.titleSmall?.copyWith(
-      fontWeight: FontWeight.w700,
-    );
     // The switch is only worth showing when it changes something.
     final bothWays = offer.tiers.any((t) => t.options.length > 1);
 
@@ -609,162 +433,16 @@ class _UpgradeScreenState extends State<UpgradeScreen>
           ),
         ),
       const SizedBox(height: 8),
-      Text('Have a code?', style: heading),
-      const SizedBox(height: 8),
-      Row(
-        children: [
-          Expanded(
-            child: TextField(
-              controller: _code,
-              enabled: !_busy,
-              autocorrect: false,
-              enableSuggestions: false,
-              textCapitalization: TextCapitalization.characters,
-              textInputAction: TextInputAction.done,
-              // Codes are the same in either case; capitals read best.
-              inputFormatters: [
-                TextInputFormatter.withFunction(
-                  (_, next) => next.copyWith(text: next.text.toUpperCase()),
-                ),
-              ],
-              onChanged: (text) {
-                // The price shown must match the code in the box.
-                if (_quote == null && _codeError == null && !_quoting) return;
-                if (_quote != null && Billing.tidyCode(text) == _applied) {
-                  return;
-                }
-                setState(_dropCode);
-              },
-              onSubmitted: (_) => _applyCode(),
-              decoration: const InputDecoration(
-                hintText: 'Discount code',
-                isDense: true,
-                contentPadding: EdgeInsets.symmetric(
-                  horizontal: 14,
-                  vertical: 12,
-                ),
-              ),
-            ),
-          ),
-          const SizedBox(width: 10),
-          OutlinedButton(
-            onPressed: _busy || _quoting ? null : _applyCode,
-            child: Text(_quoting ? 'Checking...' : 'Apply'),
-          ),
-        ],
-      ),
-      if (_codeError != null) ...[
-        const SizedBox(height: 8),
-        Text(_codeError!, style: TextStyle(color: scheme.error, height: 1.35)),
-      ],
-      if (discount != null) ...[
-        const SizedBox(height: 8),
-        Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const Padding(
-              padding: EdgeInsets.only(top: 1),
-              child: Icon(
-                Icons.check_circle_rounded,
-                size: 18,
-                color: AppColors.success,
-              ),
-            ),
-            const SizedBox(width: 8),
-            Expanded(
-              child: Text(
-                '${discount.code.toUpperCase()} applied: ${discount.percentOff}% off',
-                style: const TextStyle(
-                  color: AppColors.success,
-                  fontWeight: FontWeight.w700,
-                  height: 1.35,
-                ),
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 6),
-        Wrap(
-          crossAxisAlignment: WrapCrossAlignment.center,
-          spacing: 8,
-          children: [
-            Text('${tier.name} now costs', style: TextStyle(color: muted)),
-            Text(
-              Billing.money(discount.fullPrice, offer.currency),
-              style: TextStyle(
-                color: muted,
-                decoration: TextDecoration.lineThrough,
-              ),
-            ),
-            Text(
-              money,
-              style: theme.textTheme.titleMedium?.copyWith(
-                fontWeight: FontWeight.w800,
-              ),
-            ),
-          ],
-        ),
-      ],
-      const SizedBox(height: 20),
-      // Nothing to pay means no way of paying to choose.
-      if (!free) ...[
-        Text('Pay with', style: heading),
-        const SizedBox(height: 8),
-        _Segments(
-          items: [
-            for (final m in offer.methods)
-              m == 'mpesa'
-                  ? (m, 'M-Pesa', Icons.phone_android_rounded)
-                  : (m, 'Card', Icons.credit_card_rounded),
-          ],
-          selected: _method,
-          onChanged: _busy
-              ? null
-              : (method) => setState(() {
-                  _method = method;
-                  _say(null);
-                }),
-        ),
-        if (_method == 'mpesa') ...[
-          const SizedBox(height: 10),
-          TextField(
-            controller: _phone,
-            enabled: !_busy,
-            keyboardType: TextInputType.phone,
-            autofillHints: const [AutofillHints.telephoneNumber],
-            inputFormatters: [
-              FilteringTextInputFormatter.allow(RegExp(r'[0-9+ ]')),
-              LengthLimitingTextInputFormatter(16),
-            ],
-            decoration: const InputDecoration(
-              labelText: 'M-Pesa number',
-              hintText: '0712 345 678',
-              prefixIcon: Icon(Icons.phone_android_rounded),
-            ),
-          ),
-        ],
-        const SizedBox(height: 16),
-      ],
       ...note,
       PrimaryButton(
-        onPressed: _busy || _quoting ? null : _pay,
-        label: _busy
-            ? 'One moment...'
-            : free
-            ? 'Get ${tier.name} free'
-            : _method == 'mpesa'
-            ? 'Pay $money with M-Pesa'
-            : 'Pay $money by card',
+        onPressed: _busy ? null : _openWebsite,
+        label: _busy ? 'One moment...' : 'Continue on the website',
       ),
       const SizedBox(height: 12),
       Text(
-        free
-            ? 'Your code covers the whole price. There is nothing to pay.'
-            : _method == 'mpesa'
-            ? 'A payment request comes to your phone. You approve it with '
-                  'your M-Pesa PIN.'
-            : 'Your card details go straight to Paystack. Brain O\' Clock never '
-                  'sees them.',
+        'You pay on our website, with M-Pesa or a card, and a discount '
+        'code goes in there too. Then come back to this app: your plan '
+        'updates by itself.',
         textAlign: TextAlign.center,
         style: theme.textTheme.bodySmall?.copyWith(color: muted),
       ),
@@ -791,13 +469,10 @@ class _UpgradeScreenState extends State<UpgradeScreen>
               ),
             const SizedBox(height: 16),
             Text(
-              !_timedOut
-                  ? _waitMessage
-                  : _waitingForMpesa
-                  ? 'Still waiting for M-Pesa. If you approved it, tap Check '
-                        'again.'
-                  : 'Still waiting for the payment. If you paid, tap Check '
-                        'again.',
+              _timedOut
+                  ? 'Still waiting for the payment. If you have paid, tap '
+                        'Check again.'
+                  : 'Finish paying on the website, then come back here.',
               textAlign: TextAlign.center,
               style: theme.textTheme.titleMedium?.copyWith(
                 fontWeight: FontWeight.w700,
@@ -806,8 +481,7 @@ class _UpgradeScreenState extends State<UpgradeScreen>
             if (!_timedOut) ...[
               const SizedBox(height: 8),
               Text(
-                'Keep this screen open. It changes by itself when the '
-                'payment arrives.',
+                'This screen changes by itself when the payment arrives.',
                 textAlign: TextAlign.center,
                 style: theme.textTheme.bodyMedium?.copyWith(
                   color: theme.colorScheme.onSurface.withValues(alpha: 0.62),
@@ -825,6 +499,14 @@ class _UpgradeScreenState extends State<UpgradeScreen>
                 child: PrimaryButton(
                   onPressed: _checking ? null : () => _check(asked: true),
                   label: _checking ? 'Checking...' : 'Check again',
+                ),
+              )
+            else
+              SizedBox(
+                width: double.infinity,
+                child: OutlinedButton(
+                  onPressed: _busy ? null : () => _openWebsite(again: true),
+                  child: Text(_busy ? 'One moment...' : 'Open the website again'),
                 ),
               ),
             TextButton(onPressed: _cancel, child: const Text('Cancel')),

@@ -1,5 +1,5 @@
-// Buying a plan: the calls to the server, the payment that is remembered
-// while the user pays, and the plans screen.
+// Buying a plan: the calls to the server, the hand-over to the website where
+// the user pays, and the plans screen.
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
@@ -7,11 +7,11 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:material_ui/material_ui.dart';
-import 'package:quiz_alarm/screens/card_pay_page.dart';
 import 'package:quiz_alarm/screens/upgrade_screen.dart';
 import 'package:quiz_alarm/services/account.dart';
 import 'package:quiz_alarm/services/ai_client.dart';
 import 'package:quiz_alarm/services/billing.dart';
+import 'package:quiz_alarm/services/server_config.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'helpers.dart';
@@ -93,7 +93,7 @@ void main() {
   setUp(() async {
     await resetApp(signedIn: true);
     Billing.resetForTest();
-    UpgradeScreen.openCardPage = null;
+    UpgradeScreen.openWebsite = null;
   });
 
   test('plans are read with tiers, prices, ways to pay and the plan', () async {
@@ -540,41 +540,65 @@ void main() {
     );
   });
 
-  test('the card page: where it may go and when it is finished', () {
-    const done = 'https://server.example/brainwake/paid';
-    expect(
-      cardPageMove('$done?reference=bw_1', doneUrl: done),
-      CardPageMove.finished,
+  test('the website address carries a one-time code after the #', () async {
+    final requests = fakePay((_) => ok({'code': 'abc-DEF_1', 'expires_in': 120}));
+    final url = await Billing.checkoutUrl(tier: 'pro', period: 'year');
+    expect(requests.single.method, 'POST');
+    expect(requests.single.url.path, endsWith('/v1/pay/handoff'));
+    expect(requests.single.headers['Authorization'], 'Bearer test-token');
+    expect(url, '${ServerConfig.payUrl}#code=abc-DEF_1&tier=pro&period=year');
+    // After the #, so the browser never sends it to any server.
+    expect(Uri.parse(url).query, isEmpty);
+    expect(Uri.parse(url).fragment, startsWith('code=abc-DEF_1'));
+  });
+
+  test('a hand-over the server answered badly is an error', () async {
+    fakePay((_) => ok({'expires_in': 120}));
+    await expectLater(Billing.checkoutUrl(), throwsA(isA<BillingException>()));
+    fakePay((_) => refused(401, 'Your sign-in has expired. Sign in again.'));
+    await expectLater(
+      Billing.checkoutUrl(),
+      throwsA(
+        isA<BillingException>().having(
+          (e) => e.message,
+          'message',
+          'Your sign-in has expired. Sign in again.',
+        ),
+      ),
     );
-    expect(
-      cardPageMove('https://checkout.paystack.com/x', doneUrl: done),
-      CardPageMove.allow,
-    );
-    expect(
-      cardPageMove('https://bank.example/3ds', doneUrl: ''),
-      CardPageMove.allow,
-    );
-    // No finish address given: nothing counts as finished.
-    expect(cardPageMove('http://x.example/', doneUrl: ''), CardPageMove.block);
-    for (final bad in [
-      'http://checkout.paystack.com/x',
-      'intent://pay#Intent;end',
-      'tel:0712345678',
-      'javascript:alert(1)',
-      'about:blank',
-      'not an address',
-    ]) {
-      expect(cardPageMove(bad, doneUrl: done), CardPageMove.block, reason: bad);
-    }
-    // Banks build their confirmation step in blank frames inside the page.
-    expect(
-      cardPageMove('about:blank', doneUrl: done, mainFrame: false),
-      CardPageMove.allow,
-    );
-    expect(
-      cardPageMove('http://x.example/', doneUrl: done, mainFrame: false),
-      CardPageMove.block,
-    );
+  });
+
+  test('a new plan after paying on the website is noticed', () async {
+    var paidOnSite = false;
+    fakePay((_) => ok(paidOnSite ? {..._offer, ..._onPro} : _offer));
+    var downloaded = 0;
+    Billing.onPaid = () async => downloaded++;
+    final before = await Billing.plans();
+
+    expect(await Billing.planChangedSince(before), isNull);
+    expect(Billing.changes.value, 0);
+
+    paidOnSite = true;
+    final status = await Billing.planChangedSince(before);
+    expect(status, isNotNull);
+    expect(status!.paid, isTrue);
+    expect(status.tierName, 'Pro');
+    expect(status.expires, DateTime.utc(2026, 12, 21, 10));
+    expect(Billing.changes.value, 1);
+    expect(downloaded, 1);
+  });
+
+  test('more days on the same plan, or another tier, also count', () async {
+    final onPro = {..._offer, ..._onPro};
+    fakePay((_) => ok(onPro));
+    final before = await Billing.plans();
+    expect(await Billing.planChangedSince(before), isNull);
+
+    fakePay((_) => ok({...onPro, 'expires': '2027-01-20T10:00:00+00:00'}));
+    expect(await Billing.planChangedSince(before), isNotNull);
+
+    fakePay((_) => ok({...onPro, 'tier': 'max', 'tier_name': 'Max'}));
+    expect(await Billing.planChangedSince(before), isNotNull);
   });
 
   group('the plans screen', () {
@@ -596,28 +620,8 @@ void main() {
     }
 
     Finder rich(String text) => find.text(text, findRichText: true);
-    final codeBox = find.byType(TextField).first;
-    final phoneBox = find.widgetWithText(TextField, 'M-Pesa number');
     final expires = Billing.day(DateTime.utc(2026, 12, 21, 10));
-
-    http.Response quoteFor(http.Request request) {
-      final body = jsonDecode(request.body) as Map<String, dynamic>;
-      final full = body['period'] == 'year' ? 2500.0 : 300.0;
-      final (off, why) = switch (body['code']) {
-        'HALF' => (50, ''),
-        'GIFT' => (100, ''),
-        'OLD' => (0, 'That code has expired.'),
-        _ => (0, 'That code is not valid.'),
-      };
-      return ok({
-        'price': full * (100 - off) / 100,
-        'full_price': full,
-        'percent_off': off,
-        'currency': 'KES',
-        'code': off == 0 ? '' : body['code'],
-        'code_message': why,
-      });
-    }
+    const go = 'Continue on the website';
 
     testWidgets('tiers, the period switch and the saving', (tester) async {
       fakePay((_) => ok(_offer));
@@ -639,7 +643,11 @@ void main() {
       expect(find.text('1000 AI requests a day'), findsOneWidget);
       expect(find.textContaining('Save KES'), findsNothing);
       expect(find.text('Your plan'), findsNothing);
-      expect(find.text('Pay KES 300 with M-Pesa'), findsOneWidget);
+      // Paying happens on the website: no card, number or code boxes here.
+      expect(find.text(go), findsOneWidget);
+      expect(find.byType(TextField), findsNothing);
+      expect(find.text('Pay with'), findsNothing);
+      expect(find.textContaining('Pay KES'), findsNothing);
 
       await tester.tap(find.text('Yearly'));
       await tester.pumpAndSettle();
@@ -647,46 +655,14 @@ void main() {
       expect(find.text('Save KES 1,100'), findsOneWidget);
       // Max is not sold by the year: it shows what it has.
       expect(rich('KES 600 / month'), findsOneWidget);
-      expect(find.text('Pay KES 2,500 with M-Pesa'), findsOneWidget);
     });
 
-    testWidgets('choosing a tier and a way to pay', (tester) async {
-      fakePay((_) => ok(_offer));
-      await open(tester);
-      expect(phoneBox, findsOneWidget);
-      await tester.tap(find.text('Max'));
-      await tester.pumpAndSettle();
-      expect(find.text('Pay KES 600 with M-Pesa'), findsOneWidget);
-
-      await tester.tap(find.text('Card'));
-      await tester.pumpAndSettle();
-      expect(find.text('Pay KES 600 by card'), findsOneWidget);
-      expect(phoneBox, findsNothing);
-      expect(
-        find.text(
-          'Your card details go straight to Paystack. Brain O\' Clock never '
-          'sees them.',
-        ),
-        findsOneWidget,
-      );
-    });
-
-    testWidgets('one option per tier: no switch. No M-Pesa: no number', (
-      tester,
-    ) async {
-      fakePay(
-        (_) => ok({
-          ..._offer,
-          'methods': ['card'],
-          'tiers': [_max],
-        }),
-      );
+    testWidgets('one option per tier: no switch', (tester) async {
+      fakePay((_) => ok({..._offer, 'tiers': [_max]}));
       await open(tester);
       expect(find.text('Monthly'), findsNothing);
       expect(find.text('Yearly'), findsNothing);
-      expect(find.text('M-Pesa'), findsNothing);
-      expect(phoneBox, findsNothing);
-      expect(find.text('Pay KES 600 by card'), findsOneWidget);
+      expect(find.text(go), findsOneWidget);
     });
 
     testWidgets('a tier sold by the year only starts on the year', (
@@ -709,7 +685,6 @@ void main() {
       expect(rich('KES 2,500 / year'), findsOneWidget);
       // Nothing to compare the year with, so no saving is claimed.
       expect(find.textContaining('Save KES'), findsNothing);
-      expect(find.text('Pay KES 2,500 with M-Pesa'), findsOneWidget);
     });
 
     testWidgets('on a plan already: marked, and buying it adds days', (
@@ -734,473 +709,133 @@ void main() {
       expect(find.text('Your plan'), findsNothing);
     });
 
-    testWidgets('a code that works: the discount and the new price', (
-      tester,
-    ) async {
-      final requests = fakePay(
-        (request) => call(request) == 'plans' ? ok(_offer) : quoteFor(request),
-      );
-      await open(tester);
-      await tester.enterText(codeBox, 'half');
-      await tester.tap(find.text('Apply'));
-      await tester.pumpAndSettle();
-      // Shown in capitals whatever was typed.
-      expect(find.text('HALF'), findsOneWidget);
-      expect(jsonDecode(requests.last.body), {
-        'tier': 'pro',
-        'period': 'month',
-        'code': 'HALF',
-      });
-      expect(find.text('HALF applied: 50% off'), findsOneWidget);
-      final full = tester.widget<Text>(find.text('KES 300'));
-      expect(full.style!.decoration, TextDecoration.lineThrough);
-      expect(find.text('KES 150'), findsOneWidget);
-      expect(find.text('Pay KES 150 with M-Pesa'), findsOneWidget);
-
-      // Another period is priced again with the same code.
-      await tester.tap(find.text('Yearly'));
-      await tester.pumpAndSettle();
-      expect(jsonDecode(requests.last.body)['period'], 'year');
-      expect(find.text('Pay KES 1,250 with M-Pesa'), findsOneWidget);
-
-      // Changing the code takes the discount away until it is applied.
-      await tester.enterText(codeBox, 'HAL');
-      await tester.pumpAndSettle();
-      expect(find.textContaining('applied'), findsNothing);
-      expect(find.text('Pay KES 2,500 with M-Pesa'), findsOneWidget);
-    });
-
-    testWidgets('a code that does not work: the reason, the full price', (
-      tester,
-    ) async {
-      fakePay(
-        (request) => call(request) == 'plans' ? ok(_offer) : quoteFor(request),
-      );
-      await open(tester);
-      await tester.enterText(codeBox, 'old');
-      await tester.tap(find.text('Apply'));
-      await tester.pumpAndSettle();
-      final why = tester.widget<Text>(find.text('That code has expired.'));
-      expect(
-        why.style!.color,
-        Theme.of(tester.element(find.byType(UpgradeScreen))).colorScheme.error,
-      );
-      expect(find.textContaining('applied'), findsNothing);
-      expect(find.text('Pay KES 300 with M-Pesa'), findsOneWidget);
-    });
-
-    testWidgets('paying with a typed code prices it first', (tester) async {
-      final requests = fakePay(
-        (request) => call(request) == 'plans' ? ok(_offer) : quoteFor(request),
-      );
-      await open(tester);
-      await tester.enterText(phoneBox, '0712345678');
-      await tester.enterText(codeBox, 'HALF');
-      await tester.tap(find.text('Pay KES 300 with M-Pesa'));
-      await tester.pumpAndSettle();
-      // Nothing was started: the user sees the new price first.
-      expect(requests.map(call), ['plans', 'quote']);
-      expect(find.text('Pay KES 150 with M-Pesa'), findsOneWidget);
-    });
-
-    testWidgets('a free code: no way to pay to choose, plan at once', (
-      tester,
-    ) async {
+    testWidgets('the button opens the website with a code, then the plan '
+        'change is noticed', (tester) async {
+      var paidOnSite = false;
       final requests = fakePay(
         (request) => switch (call(request)) {
-          'plans' => ok(_offer),
-          'quote' => quoteFor(request),
-          _ => ok({'reference': 'bw_3', 'status': 'paid', ..._onPro}),
+          'handoff' => ok({'code': 'abc', 'expires_in': 120}),
+          _ => ok(paidOnSite ? {..._offer, ..._onPro} : _offer),
         },
       );
+      final opened = <String>[];
+      UpgradeScreen.openWebsite = (url) async {
+        opened.add(url);
+        return true;
+      };
       await open(tester);
-      await tester.enterText(codeBox, 'GIFT');
-      await tester.tap(find.text('Apply'));
+      await tester.tap(find.text('Max'));
       await tester.pumpAndSettle();
-      expect(find.text('GIFT applied: 100% off'), findsOneWidget);
-      expect(find.text('Pay with'), findsNothing);
-      expect(phoneBox, findsNothing);
-      expect(find.textContaining('Pay KES'), findsNothing);
-
-      await tester.tap(find.text('Get Pro free'));
-      await tester.pumpAndSettle();
-      expect(jsonDecode(requests.last.body), {
-        'tier': 'pro',
-        'period': 'month',
-        'code': 'GIFT',
-        'method': 'card',
-      });
-      expect(find.text('You are on Pro until $expires.'), findsOneWidget);
-      expect(find.text('Pro until $expires'), findsOneWidget);
-      expect(await pending(), isNull);
-      expect(Billing.watching, isFalse);
-    });
-
-    testWidgets('M-Pesa: waits, keeps asking, then paid', (tester) async {
-      var answer = 'pending';
-      final requests = fakePay(
-        (request) => switch (call(request)) {
-          'plans' => ok(_offer),
-          'start' => ok({
-            'reference': 'bw_9',
-            'status': 'pending',
-            'message':
-                'Check your phone (+254712345678) and enter your M-Pesa PIN.',
-          }),
-          _ => ok({
-            'status': answer,
-            'premium': answer == 'paid',
-            'tier': answer == 'paid' ? 'pro' : '',
-            'tier_name': answer == 'paid' ? 'Pro' : '',
-            'expires': answer == 'paid' ? '2026-12-21T10:00:00+00:00' : null,
-          }),
-        },
-      );
-      await open(tester);
-      await tester.enterText(phoneBox, '0712 345 678');
-      await tester.tap(find.text('Pay KES 300 with M-Pesa'));
+      await tester.tap(find.text(go));
       await arrive(tester);
-      expect(jsonDecode(requests.last.body), {
-        'tier': 'pro',
-        'period': 'month',
-        'code': '',
-        'method': 'mpesa',
-        'phone': '0712 345 678',
-      });
+
+      expect(requests.map(call), ['plans', 'handoff']);
+      // The page, the one-time code, and what was being looked at.
+      expect(opened.single, '${ServerConfig.payUrl}#code=abc&tier=max&period=month');
       expect(
-        find.text(
-          'Check your phone (+254712345678) and enter your M-Pesa PIN.',
-        ),
+        find.text('Finish paying on the website, then come back here.'),
         findsOneWidget,
       );
-      expect(find.byType(CircularProgressIndicator), findsOneWidget);
-      expect(Billing.watching, isTrue);
-      expect(await pending(), 'bw_9');
-      // Nothing is asked before the first wait is over.
-      expect(requests.map(call), ['plans', 'start']);
+      expect(find.text(go), findsNothing);
 
-      await tester.pump(const Duration(seconds: 4));
-      await arrive(tester);
-      expect(requests.map(call), ['plans', 'start', 'verify']);
-      expect(find.byType(CircularProgressIndicator), findsOneWidget);
-
-      answer = 'paid';
-      await tester.pump(const Duration(seconds: 4));
+      // The user pays on the website; the next question finds the new plan.
+      paidOnSite = true;
+      await tester.pump(UpgradeScreen.pollEvery);
       await arrive(tester);
       expect(find.text('You are on Pro until $expires.'), findsOneWidget);
-      // The plan line at the top follows.
-      expect(find.text('Free plan'), findsNothing);
-      expect(find.text('Pro until $expires'), findsOneWidget);
-      expect(Billing.watching, isFalse);
-      expect(await pending(), isNull);
-
-      // Paid: the asking has stopped.
-      final asked = requests.length;
-      await tester.pump(const Duration(seconds: 30));
-      expect(requests, hasLength(asked));
       expect(find.text('Done'), findsOneWidget);
     });
 
-    testWidgets('M-Pesa: the remembered number is filled in', (tester) async {
-      SharedPreferences.setMockInitialValues({Billing.phonePref: '0712345678'});
-      fakePay((_) => ok(_offer));
-      await open(tester);
-      expect(find.text('0712345678'), findsOneWidget);
-    });
-
-    testWidgets('M-Pesa: after two minutes, Check again or Cancel', (
+    testWidgets('a browser that cannot open says so and stays on the plans', (
       tester,
     ) async {
-      var answer = 'pending';
-      final requests = fakePay(
+      fakePay(
         (request) => switch (call(request)) {
-          'plans' => ok(_offer),
-          'start' => ok({
-            'reference': 'bw_9',
-            'status': 'pending',
-            'message': 'Check your phone.',
-          }),
-          _ => ok({'status': answer, 'premium': answer == 'paid'}),
+          'handoff' => ok({'code': 'abc', 'expires_in': 120}),
+          _ => ok(_offer),
         },
       );
+      UpgradeScreen.openWebsite = (_) async => false;
       await open(tester);
-      await tester.enterText(phoneBox, '0712345678');
-      await tester.tap(find.text('Pay KES 300 with M-Pesa'));
+      await tester.tap(find.text(go));
       await arrive(tester);
-      for (var i = 0; i < 30; i++) {
-        await tester.pump(const Duration(seconds: 4));
+      expect(
+        find.text(
+          'Could not open the browser. Check that this phone has one, then '
+          'try again.',
+        ),
+        findsOneWidget,
+      );
+      expect(find.text(go), findsOneWidget);
+      expect(find.text('Cancel'), findsNothing);
+    });
+
+    testWidgets('a server that refuses the hand-over is said so', (
+      tester,
+    ) async {
+      fakePay(
+        (request) => switch (call(request)) {
+          'handoff' => refused(401, 'Your sign-in has expired. Sign in again.'),
+          _ => ok(_offer),
+        },
+      );
+      UpgradeScreen.openWebsite = (_) async => true;
+      await open(tester);
+      await tester.tap(find.text(go));
+      await arrive(tester);
+      expect(
+        find.text('Your sign-in has expired. Sign in again.'),
+        findsOneWidget,
+      );
+      expect(find.text(go), findsOneWidget);
+    });
+
+    testWidgets('after a long wait: Check again, or Cancel', (tester) async {
+      UpgradeScreen.pollEvery = const Duration(seconds: 1);
+      UpgradeScreen.pollFor = const Duration(seconds: 3);
+      addTearDown(() {
+        UpgradeScreen.pollEvery = const Duration(seconds: 5);
+        UpgradeScreen.pollFor = const Duration(minutes: 10);
+      });
+      final requests = fakePay(
+        (request) => switch (call(request)) {
+          'handoff' => ok({'code': 'abc', 'expires_in': 120}),
+          _ => ok(_offer),
+        },
+      );
+      UpgradeScreen.openWebsite = (_) async => true;
+      await open(tester);
+      await tester.tap(find.text(go));
+      await arrive(tester);
+      for (var i = 0; i < 4; i++) {
+        await tester.pump(const Duration(seconds: 1));
         await arrive(tester);
       }
       expect(
         find.text(
-          'Still waiting for M-Pesa. If you approved it, tap Check again.',
+          'Still waiting for the payment. If you have paid, tap Check again.',
         ),
         findsOneWidget,
       );
-      expect(find.byType(CircularProgressIndicator), findsNothing);
-      // It has stopped asking by itself.
-      final asked = requests.length;
-      await tester.pump(const Duration(seconds: 30));
-      expect(requests, hasLength(asked));
 
-      // Coming back to the app asks once more.
-      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
-      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
-      await arrive(tester);
-      expect(requests, hasLength(asked + 1));
-
-      answer = 'paid';
       await tester.tap(find.text('Check again'));
       await arrive(tester);
-      expect(find.text('You are on premium.'), findsNothing);
-      expect(find.text('You are on Premium.'), findsOneWidget);
-    });
-
-    testWidgets('M-Pesa: a payment that failed goes back to the plans', (
-      tester,
-    ) async {
-      fakePay(
-        (request) => switch (call(request)) {
-          'plans' => ok(_offer),
-          'start' => ok({'reference': 'bw_9', 'status': 'pending'}),
-          _ => ok({'status': 'failed', 'premium': false, 'expires': null}),
-        },
-      );
-      await open(tester);
-      await tester.enterText(phoneBox, '0712345678');
-      await tester.tap(find.text('Pay KES 300 with M-Pesa'));
-      await arrive(tester);
-      // The server sent no words of its own.
-      expect(
-        find.text('Check your phone and enter your M-Pesa PIN.'),
-        findsOneWidget,
-      );
-      await tester.pump(const Duration(seconds: 4));
-      await tester.pumpAndSettle();
       expect(
         find.text(
-          'That payment did not go through. Nothing was charged. Try again.',
+          'No payment has arrived yet. If you have just paid, give it a '
+          'minute.',
         ),
         findsOneWidget,
       );
-      expect(find.text('Pay KES 300 with M-Pesa'), findsOneWidget);
-      expect(Billing.watching, isFalse);
-      expect(await pending(), isNull);
-    });
 
-    testWidgets('M-Pesa: Cancel and leaving both stop the asking', (
-      tester,
-    ) async {
-      final requests = fakePay(
-        (request) => switch (call(request)) {
-          'plans' => ok(_offer),
-          'start' => ok({'reference': 'bw_9', 'status': 'pending'}),
-          _ => ok({'status': 'pending', 'premium': false}),
-        },
-      );
-      await open(tester);
-      await tester.enterText(phoneBox, '0712345678');
-      await tester.tap(find.text('Pay KES 300 with M-Pesa'));
-      await arrive(tester);
       await tester.tap(find.text('Cancel'));
       await tester.pumpAndSettle();
-      expect(find.text('Pay KES 300 with M-Pesa'), findsOneWidget);
-      var asked = requests.length;
-      await tester.pump(const Duration(seconds: 30));
-      expect(requests, hasLength(asked));
-      // Still remembered: the app checks it the next time it is opened.
-      expect(await pending(), 'bw_9');
-      expect(Billing.watching, isFalse);
+      expect(find.text(go), findsOneWidget);
 
-      // Start again, then leave the screen while it waits.
-      await tester.tap(find.text('Pay KES 300 with M-Pesa'));
-      await arrive(tester);
-      expect(Billing.watching, isTrue);
-      asked = requests.length;
-      await tester.pumpWidget(const MaterialApp(home: SizedBox()));
-      await tester.pump(const Duration(minutes: 1));
-      expect(requests, hasLength(asked));
-      expect(Billing.watching, isFalse);
-    });
-
-    testWidgets('M-Pesa: a number the server refuses is said so', (
-      tester,
-    ) async {
-      final requests = fakePay(
-        (request) => call(request) == 'plans'
-            ? ok(_offer)
-            : refused(
-                422,
-                'Enter your M-Pesa number, for example 0712 345 678.',
-              ),
-      );
-      await open(tester);
-      // An empty box is caught before the server is asked.
-      await tester.tap(find.text('Pay KES 300 with M-Pesa'));
-      await tester.pumpAndSettle();
-      expect(
-        find.text('Enter your M-Pesa number, for example 0712 345 678.'),
-        findsOneWidget,
-      );
-      expect(requests.map(call), ['plans']);
-
-      await tester.enterText(phoneBox, '12');
-      await tester.tap(find.text('Pay KES 300 with M-Pesa'));
-      await tester.pumpAndSettle();
-      expect(requests.map(call), ['plans', 'start']);
-      expect(
-        find.text('Enter your M-Pesa number, for example 0712 345 678.'),
-        findsOneWidget,
-      );
-      expect(find.text('Pay KES 300 with M-Pesa'), findsOneWidget);
-      expect(await pending(), isNull);
-    });
-
-    testWidgets('card: the page is shown, then the payment is checked', (
-      tester,
-    ) async {
-      final shown = <String>[];
-      UpgradeScreen.openCardPage = (_, url, doneUrl) async {
-        shown.addAll([url, doneUrl]);
-        return true;
-      };
-      final requests = fakePay(
-        (request) => switch (call(request)) {
-          'plans' => ok(_offer),
-          'start' => ok({
-            'reference': 'bw_9',
-            'status': 'pending',
-            'url': 'https://checkout.paystack.com/9',
-            'done_url': 'https://server.example/brainwake/paid',
-          }),
-          _ => ok({'status': 'paid', ..._onPro}),
-        },
-      );
-      await open(tester);
-      await tester.tap(find.text('Card'));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('Pay KES 300 by card'));
-      await tester.pumpAndSettle();
-      expect(shown, [
-        'https://checkout.paystack.com/9',
-        'https://server.example/brainwake/paid',
-      ]);
-      expect(requests.map(call), ['plans', 'start', 'verify']);
-      expect(find.text('You are on Pro until $expires.'), findsOneWidget);
-      expect(await pending(), isNull);
-      expect(Billing.watching, isFalse);
-    });
-
-    testWidgets('card: closing the page early goes back to the plans', (
-      tester,
-    ) async {
-      UpgradeScreen.openCardPage = (_, _, _) async => false;
-      fakePay(
-        (request) => switch (call(request)) {
-          'plans' => ok(_offer),
-          'start' => ok({
-            'reference': 'bw_9',
-            'status': 'pending',
-            'url': 'https://checkout.paystack.com/9',
-            'done_url': 'https://server.example/brainwake/paid',
-          }),
-          _ => ok({'status': 'pending', 'premium': false}),
-        },
-      );
-      await open(tester);
-      await tester.tap(find.text('Card'));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('Pay KES 300 by card'));
-      await tester.pumpAndSettle();
-      expect(
-        find.textContaining('The card payment was not finished.'),
-        findsOneWidget,
-      );
-      expect(find.text('Pay KES 300 by card'), findsOneWidget);
-      // If they did pay after all, the app finds out later.
-      expect(await pending(), 'bw_9');
-      expect(Billing.watching, isFalse);
-    });
-
-    testWidgets('card: finished but not confirmed yet keeps asking', (
-      tester,
-    ) async {
-      var answer = 'pending';
-      UpgradeScreen.openCardPage = (_, _, _) async => true;
-      fakePay(
-        (request) => switch (call(request)) {
-          'plans' => ok(_offer),
-          'start' => ok({
-            'reference': 'bw_9',
-            'status': 'pending',
-            'url': 'https://checkout.paystack.com/9',
-            'done_url': 'https://server.example/brainwake/paid',
-          }),
-          _ => ok({'status': answer, ...(answer == 'paid' ? _onPro : {})}),
-        },
-      );
-      await open(tester);
-      await tester.tap(find.text('Card'));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('Pay KES 300 by card'));
-      await arrive(tester);
-      expect(find.textContaining('Confirming your payment.'), findsOneWidget);
-      answer = 'paid';
-      await tester.pump(const Duration(seconds: 4));
-      await arrive(tester);
-      expect(find.text('You are on Pro until $expires.'), findsOneWidget);
-    });
-
-    testWidgets('card: where no page can be shown, it says so', (tester) async {
-      // The test runs as an Android phone by default; pretend otherwise.
-      debugDefaultTargetPlatformOverride = TargetPlatform.linux;
-      final requests = fakePay((_) => ok(_offer));
-      await open(tester);
-      await tester.tap(find.text('Card'));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('Pay KES 300 by card'));
-      await tester.pumpAndSettle();
-      expect(
-        find.text('Card payment is only available in the phone app.'),
-        findsOneWidget,
-      );
-      // Nothing was started, so nothing is left waiting.
-      expect(requests.map(call), ['plans']);
-      debugDefaultTargetPlatformOverride = null;
-    });
-
-    testWidgets('fits a small phone with everything showing', (tester) async {
-      // An overflow anywhere fails the test by itself.
-      tester.view.physicalSize = const Size(320, 568);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
-      fakePay(
-        (request) => switch (call(request)) {
-          'plans' => ok({..._offer, ..._onPro}),
-          'quote' => quoteFor(request),
-          _ => ok({'reference': 'bw_9', 'status': 'pending'}),
-        },
-      );
-      await tester.pumpWidget(const MaterialApp(home: UpgradeScreen()));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('Yearly'));
-      await tester.pumpAndSettle();
-      expect(find.text('Save KES 1,100'), findsOneWidget);
-      final list = find.byType(Scrollable).first;
-      await tester.scrollUntilVisible(
-        find.text('Apply'),
-        200,
-        scrollable: list,
-      );
-      await tester.enterText(codeBox, 'HALF');
-      await tester.tap(find.text('Apply'));
-      await tester.pumpAndSettle();
-      final pay = find.text('Pay KES 1,250 with M-Pesa');
-      await tester.scrollUntilVisible(pay, 200, scrollable: list);
-      await tester.enterText(phoneBox, '0712345678');
-      await tester.tap(pay);
-      await arrive(tester);
-      expect(find.text('Cancel'), findsOneWidget);
+      // Cancelled: nothing keeps asking the server.
+      final asked = requests.length;
+      await tester.pump(const Duration(seconds: 10));
+      expect(requests.length, asked);
     });
 
     testWidgets('not on sale: says so and offers nothing to pay', (
@@ -1210,8 +845,7 @@ void main() {
       await open(tester);
       expect(find.text('Free plan'), findsOneWidget);
       expect(find.text('Plans are not on sale yet.'), findsOneWidget);
-      expect(find.textContaining('Pay KES'), findsNothing);
-      expect(find.text('Have a code?'), findsNothing);
+      expect(find.text(go), findsNothing);
     });
 
     testWidgets('a failed load can be tried again', (tester) async {
@@ -1221,7 +855,35 @@ void main() {
       fakePay((_) => ok(_offer));
       await tester.tap(find.text('Try again'));
       await tester.pumpAndSettle();
-      expect(find.text('Pay KES 300 with M-Pesa'), findsOneWidget);
+      expect(find.text(go), findsOneWidget);
+    });
+
+    testWidgets('fits a small phone with everything showing', (tester) async {
+      // An overflow anywhere fails the test by itself.
+      tester.view.physicalSize = const Size(320, 568);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      fakePay(
+        (request) => switch (call(request)) {
+          'handoff' => ok({'code': 'abc', 'expires_in': 120}),
+          _ => ok({..._offer, ..._onPro}),
+        },
+      );
+      UpgradeScreen.openWebsite = (_) async => true;
+      await tester.pumpWidget(const MaterialApp(home: UpgradeScreen()));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Yearly'));
+      await tester.pumpAndSettle();
+      expect(find.text('Save KES 1,100'), findsOneWidget);
+      final list = find.byType(Scrollable).first;
+      await tester.scrollUntilVisible(
+        find.text(go),
+        200,
+        scrollable: list,
+      );
+      await tester.tap(find.text(go));
+      await arrive(tester);
+      expect(find.text('Cancel'), findsOneWidget);
     });
   });
 }

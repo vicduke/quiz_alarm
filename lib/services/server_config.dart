@@ -16,6 +16,11 @@ class ServerConfig {
   static const String apiUrl =
       'https://jarvis-norys.austriaeast.cloudapp.azure.com/brainwake';
 
+  /// Where plans are paid for: a page on the website, opened in the phone's
+  /// browser from the plans screen. It is handed a one-time code in the part
+  /// of the address after "#" (never sent to any server), not the sign-in.
+  static const String payUrl = 'https://brainoclock.onrender.com/pay.html';
+
   /// The legal pages (hosted with the admin site; public).
   static const String termsUrl = 'https://brainoclock.onrender.com/terms.html';
   static const String privacyUrl =

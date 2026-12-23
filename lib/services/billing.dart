@@ -1,9 +1,11 @@
 /// Buying a plan. The server decides what is for sale (one or more tiers,
 /// each for a month or a year), prices a discount code, and takes the
-/// money through Paystack: an M-Pesa prompt on the phone, or a card page.
-/// This file asks for the plans, prices a code, starts a payment and asks
-/// whether it went through. What is sold is time paid once: nothing
-/// renews, and paying again adds days.
+/// money through Paystack. People pay on the WEBSITE, not in the app: the
+/// app gets a one-time code from the server, opens the website's pay page
+/// with it, and afterwards asks the server whether the plan changed.
+/// (Starting and checking a payment from inside the app is still here, but
+/// no screen uses it.) What is sold is time paid once: nothing renews, and
+/// paying again adds days.
 library;
 
 import 'dart:async';
@@ -446,6 +448,49 @@ class Billing {
       url: url,
       doneUrl: _text(data['done_url']),
     );
+  }
+
+  /// The address of the website's pay page for the signed-in account: the
+  /// page plus a one-time code (good for about two minutes, once) that the
+  /// website trades for a session that can buy a plan and do nothing else.
+  /// The code sits after the "#" so no server ever receives it. [tier] and
+  /// [period] only preselect what the user was looking at.
+  static Future<String> checkoutUrl({String tier = '', String period = ''}) async {
+    final data = await _call('POST', '/v1/pay/handoff', body: const {});
+    final code = data['code'];
+    if (code is! String || code.isEmpty) {
+      throw const BillingException('The server sent an unreadable reply.');
+    }
+    final parts = [
+      'code=${Uri.encodeQueryComponent(code)}',
+      if (tier.isNotEmpty) 'tier=${Uri.encodeQueryComponent(tier)}',
+      if (period.isNotEmpty) 'period=${Uri.encodeQueryComponent(period)}',
+    ];
+    return '${ServerConfig.payUrl}#${parts.join('&')}';
+  }
+
+  /// After the user went to the website to pay: asks the server for the
+  /// plan and says whether it is a new one compared with [before] (a plan
+  /// started, another tier, or more days). Returns that plan when it
+  /// changed, which also tells the rest of the app (and downloads what the
+  /// plan unlocks). Null when nothing has changed yet.
+  static Future<PaymentStatus?> planChangedSince(PremiumOffer before) async {
+    final now = await plans();
+    final changed =
+        now.premium &&
+        (!before.premium ||
+            now.tier != before.tier ||
+            now.expires != before.expires);
+    if (!changed) return null;
+    final status = PaymentStatus(
+      state: PaymentState.paid,
+      premium: true,
+      tier: now.tier,
+      tierName: now.tierName,
+      expires: now.expires,
+    );
+    _confirmed(status);
+    return status;
   }
 
   /// The M-Pesa number the user paid with last time, or "".
