@@ -30,6 +30,7 @@ import 'settings_screen.dart';
 import 'tabs/alarm_tab.dart';
 import 'tabs/question_bank_tab.dart';
 import 'tabs/reports_tab.dart';
+import 'tabs/arena_tab.dart';
 
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
@@ -53,11 +54,13 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     AlarmTab(),
     QuestionBankTab(),
     ReportsTab(),
+    ArenaTab(),
   ];
   static const List<String> _titles = [
     'Brain O\' Clock',
     'Question banks',
     'Reports',
+    'Arena',
   ];
 
   @override
@@ -561,6 +564,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                   key: TourKeys.navReports,
                   icon: const Icon(Icons.insights_rounded),
                   label: 'Reports',
+                ),
+                const NavigationDestination(
+                  icon: Icon(Icons.emoji_events_rounded),
+                  label: 'Arena',
                 ),
               ],
             ),
